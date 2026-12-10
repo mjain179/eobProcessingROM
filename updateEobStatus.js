@@ -40,22 +40,67 @@ const parseFullName = (fullName) => {
   }
 };
 
-// Function to parse PaymentDOS date into a Date (or null if invalid/missing).
-// Mirrors the parsing used in the payment processor script.
-const parsePaymentDate = (paymentDOS) => {
-  if (!paymentDOS) return null;
+// Format a date the way other notes are stamped: "YYYY-MM-DD HH:MM:SS" in local time
+// (set the TZ environment variable to choose the time zone, e.g. TZ=America/New_York)
+const formatNoteTimestamp = (date = new Date()) => {
+  const pad = (n) => String(n).padStart(2, '0');
+  return (
+    `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ` +
+    `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`
+  );
+};
+
+// Function to update story notes when moving both story_fresh and story to EOB
+const updateStoryNotes = async (storyId) => {
+  const username = 'service@motusnova.com';
+  const now = new Date();
+  const timestamp = now.toISOString(); // _metadata only
+  const notes = `EOB [${formatNoteTimestamp(now)}] ${username}: moving to EOB status as per ROM's EOB Report`;
+
   try {
-    const date = new Date(paymentDOS);
-    if (isNaN(date.getTime())) {
-      console.warn(`Invalid PaymentDOS date: ${paymentDOS}`);
-      return null;
+    const response = await fetch('https://two.motusnova.com/postal/updateNotes/', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      // /postal/updateNotes expects story_id (not storyId) and reads the
+      // username from _metadata.username, not from a top-level field.
+      body: JSON.stringify({
+        story_id: storyId,
+        notes,
+        _metadata: {
+          timestamp,
+          username,
+          formId: 'processStoryStatus',
+        },
+      }),
+    });
+
+    if (!response.ok) {
+      const detail = await response.text();
+      throw new Error(`HTTP ${response.status} ${detail}`);
     }
-    return date;
+    return true;
   } catch (error) {
-    console.warn(`Error parsing PaymentDOS: ${paymentDOS}`, error.message);
-    return null;
+    console.warn(`⚠️ updateNotes call failed for story ${storyId}:`, error.message);
+    return false;
   }
 };
+
+// // Function to parse PaymentDOS date into a Date (or null if invalid/missing).
+// // Mirrors the parsing used in the payment processor script.
+// const parsePaymentDate = (paymentDOS) => {
+//   if (!paymentDOS) return null;
+//   try {
+//     const date = new Date(paymentDOS);
+//     if (isNaN(date.getTime())) {
+//       console.warn(`Invalid PaymentDOS date: ${paymentDOS}`);
+//       return null;
+//     }
+//     return date;
+//   } catch (error) {
+//     console.warn(`Error parsing PaymentDOS: ${paymentDOS}`, error.message);
+//     return null;
+//   }
+// };
 
 // Function to call the EOB talk script reminder endpoint
 const callEobTalkScript = async (storyId) => {
@@ -368,7 +413,7 @@ const resolveRecord = async (row, contactsMap) => {
     patientContactId: insuranceData.patient_contact_id,
     currentStatus: plan.currentStatus,
     action: plan.action,
-    paymentDate: parsePaymentDate(row.PaymentDOS), // used as created_at on story writes
+    //paymentDate: parsePaymentDate(row.PaymentDOS), // used as created_at on story writes
     paymentDOSRaw: row.PaymentDOS || '',
   };
 };
@@ -506,7 +551,7 @@ const previewStoryStatus = async (csvFilePath, { exportCsv = true } = {}) => {
         planned_action: r.action,
         action_description: describeAction(r.action),
         payment_dos: r.paymentDOSRaw,
-        created_at_used: r.paymentDate ? r.paymentDate.toISOString() : 'NOW()',
+        created_at_used: 'NOW()',
       })),
       ...willSkip.map((r) => ({
         full_name: r.fullName,
@@ -559,8 +604,9 @@ const processStoryStatus = async (csvFilePath, precomputed = null) => {
     for (const r of willUpdate) {
       try {
         if (r.action === 'updateAndLog') {
-          await ordersDBtools.updateStoryFreshToEOB(r.insuranceId, r.paymentDate);
-          await ordersDBtools.insertStoryEOBLog(r.insuranceId, r.patientContactId, r.dmeContactId, r.paymentDate);
+          await ordersDBtools.updateStoryFreshToEOB(r.insuranceId, null);
+          await ordersDBtools.insertStoryEOBLog(r.insuranceId, r.patientContactId, r.dmeContactId, null);
+          const notesOk = await updateStoryNotes(r.insuranceId);
           await callEobTalkScript(r.insuranceId);
 
           // story_fresh AND story log are now EOB -> queue EOB_clinicReferral email + text
@@ -575,8 +621,8 @@ const processStoryStatus = async (csvFilePath, precomputed = null) => {
           }
 
           console.log(
-            `  ✅ ${r.fullName}: story_fresh -> EOB + log inserted (was ${r.currentStatus}, dated ${r.paymentDOSRaw || 'NOW'})` +
-              ` | email: ${notified.email}, text: ${notified.text}`
+            ` ✅ ${r.fullName}: story_fresh -> EOB + log inserted (was ${r.currentStatus}, dated NOW())` +
+              ` | notes: ${notesOk ? 'ok' : 'FAILED'} | email: ${notified.email}, text: ${notified.text}`
           );
         } else if (r.action === 'logOnly') {
           // Re-check at write time in case state changed since the preview
@@ -585,8 +631,8 @@ const processStoryStatus = async (csvFilePath, precomputed = null) => {
             console.log(`  ⏭️ ${r.fullName}: EOB story log now exists — skipping`);
             continue;
           }
-          await ordersDBtools.insertStoryEOBLog(r.insuranceId, r.patientContactId, r.dmeContactId, r.paymentDate);
-          console.log(`  ✅ ${r.fullName}: EOB story log inserted (was ${r.currentStatus}, dated ${r.paymentDOSRaw || 'NOW'})`);
+          await ordersDBtools.insertStoryEOBLog(r.insuranceId, r.patientContactId, r.dmeContactId, null);
+          console.log(`  ✅ ${r.fullName}: EOB story log inserted (was ${r.currentStatus}, dated NOW())`);
         }
 
         processedCount++;
@@ -616,7 +662,7 @@ const processStoryStatus = async (csvFilePath, precomputed = null) => {
 if (require.main === module) {
   const args = process.argv.slice(2);
   const apply = args.includes('--apply');
-  const csvFilePath = args.find((a) => !a.startsWith('--')) || 'patient_data2026_60.csv';
+  const csvFilePath = args.find((a) => !a.startsWith('--')) || 'patient_data2026_67.csv';
 
   if (!apply) {
     console.log(`DRY RUN — previewing story status updates for: ${csvFilePath}`);
@@ -656,4 +702,5 @@ module.exports = {
   getExistingContacts,
   getInsuranceDataForContact,
   sendEobNotifications,
+  updateStoryNotes,
 };
